@@ -14,18 +14,18 @@ from solver import make_wedge_nozzle, solve_nozzle, plot_results
 
 def main():
     # Gas mixture mole fractions
-    X_CO2 = 0.10
-    X_N2  = 0.89
+    X_CO2 = 0.09
+    X_N2  = 0.9
     X_H2O = 0.01
 
     # Stagnation conditions
-    T0 = 1500.0          # [K]
+    T0 = 2300.0          # [K]
     p0 = 10 * 101325.0   # 10 atm → [Pa]
 
     # Nozzle geometry
     A_throat        = 1.0e-4   # [m^2]  (1 cm^2 throat)
     area_ratio_exit = 23.69    # A_exit / A_throat
-    area_ratio_inlet = 4.5     # A_inlet / A_throat  (short converging section)
+    area_ratio_inlet = 3     # A_inlet / A_throat  (short converging section)
     half_angle_deg  = 15.0     # [deg]
 
     area_fn, darea_dx_fn, L_c, L_d = make_wedge_nozzle(
@@ -43,7 +43,16 @@ def main():
         X_CO2, X_N2, X_H2O,
         T0, p0,
         A_throat, L_c, L_d, area_fn, darea_dx_fn,
+        n_points=500,x_offset_frac=0.01,Da_threshold=1e-12
     )
+
+    # Report non-equilibrium onset location
+    x_ne = results['x_ne']
+    if x_ne is not None:
+        print(f"Non-equilibrium onset (Da > 0.1) at x_ne = {x_ne*100:.2f} cm "
+              f"(throat at x = 0)")
+    else:
+        print("Subsonic section: fully equilibrated (Da < 0.1 everywhere)")
 
     # Quick sanity checks
     x   = results['x']

@@ -367,12 +367,18 @@ def mach_from_area_ratio(AR, gamma_f, supersonic=True):
 
 def solve_nozzle(X_CO2, X_N2, X_H2O, T0, p0,
                  A_throat, L_c, L_d, area_fn, darea_dx_fn,
-                 n_points=500, x_offset_frac=0.10):
+                 n_points=500, x_offset_frac=0.01, Da_threshold=1e-6):
     """
     Solve the quasi-1D nozzle flow with vibrational non-equilibrium.
 
     Uses split integration: subsonic (inlet → throat) and supersonic
     (throat → exit) are integrated separately to avoid the M=1 singularity.
+
+    The subsonic section uses a hybrid approach:
+      - Far from throat: isentropic with vibrational equilibrium.
+      - Near throat (where Da > Da_threshold): non-equilibrium ODE.
+    The Damköhler number Da = tau_vib * |u * dT/dx| / T is estimated from
+    the isentropic solution to locate the onset of significant non-equilibrium.
 
     Parameters
     ----------
@@ -396,31 +402,159 @@ def solve_nozzle(X_CO2, X_N2, X_H2O, T0, p0,
         Number of output points per section.
     x_offset_frac : float
         Fractional offset from throat to avoid M=1 singularity (as fraction
-        of the shorter of L_c and L_d). Larger values give safer starting
-        Mach numbers away from 1.
+        of the shorter of L_c and L_d).
+    Da_threshold : float
+        Damköhler number threshold above which the non-equilibrium ODE is
+        used in the subsonic section. Default 0.1.
 
     Returns
     -------
     dict with arrays: x, rho, u, T, ev_I, ev_II, p, M, area,
-                      ev_I_eq, ev_II_eq
+                      ev_I_eq, ev_II_eq, Da_sub, x_sub, x_ne
     """
     gp  = gas_props(X_CO2, X_N2, X_H2O)
     rhs = make_rhs(area_fn, darea_dx_fn, gp, X_CO2, X_N2, X_H2O)
 
     x_off = x_offset_frac * min(L_c, L_d)
 
-    # --- Supersonic section: x_off → L_d ---
-    AR_sup = float(area_fn(x_off)) / A_throat
-    M_sup  = mach_from_area_ratio(AR_sup, gp['gamma_f'], supersonic=True)
-    rho0, u0, T_sup_init = isentropic_state(T0, p0, M_sup, gp)
-    # Vibrational modes start in equilibrium at the local temperature
-    ev_I_sup  = ev_I_eq(T_sup_init,  gp['Y_CO2'], gp['R_CO2'])
-    ev_II_sup = ev_II_eq(T_sup_init, gp['Y_CO2'], gp['Y_N2'], gp['R_CO2'], gp['R_N2'])
-    y0_sup = [rho0, u0, T_sup_init, ev_I_sup, ev_II_sup]
-
     # Per-variable absolute tolerances scaled to typical magnitudes:
     # [rho ~1 kg/m^3, u ~1e3 m/s, T ~1e3 K, ev_I ~1e5 J/kg, ev_II ~1e5 J/kg]
     atol_vec = [1e-5, 1e-1, 1e-1, 1e1, 1e1]
+
+    # -----------------------------------------------------------------------
+    # Step 1: Isentropic subsonic pre-computation
+    # -----------------------------------------------------------------------
+    x_sub_arr = np.linspace(-L_c, -x_off, n_points)
+    rho_sub  = np.empty(n_points)
+    u_sub    = np.empty(n_points)
+    T_sub    = np.empty(n_points)
+    p_sub    = np.empty(n_points)
+    evI_sub  = np.empty(n_points)
+    evII_sub = np.empty(n_points)
+
+    for i, xi in enumerate(x_sub_arr):
+        AR_i = float(area_fn(xi)) / A_throat
+        M_i  = mach_from_area_ratio(AR_i, gp['gamma_f'], supersonic=False)
+        rho_i, u_i, T_i = isentropic_state(T0, p0, M_i, gp)
+        rho_sub[i]  = rho_i
+        u_sub[i]    = u_i
+        T_sub[i]    = T_i
+        p_sub[i]    = rho_i * gp['R_mix'] * T_i
+        evI_sub[i]  = ev_I_eq(T_i,  gp['Y_CO2'], gp['R_CO2'])
+        evII_sub[i] = ev_II_eq(T_i, gp['Y_CO2'], gp['Y_N2'], gp['R_CO2'], gp['R_N2'])
+
+    # -----------------------------------------------------------------------
+    # Step 2: Damköhler stiffness criterion
+    # Da = tau_vib * |u * dT/dx| / T  (dimensionless flow-to-relaxation ratio)
+    # -----------------------------------------------------------------------
+    tau_vib_sub = np.array([
+        max(relaxation_times(T_sub[i], X_CO2, X_N2, X_H2O, p_sub[i]))
+        for i in range(n_points)
+    ])
+    dTdx_sub = np.gradient(T_sub, x_sub_arr)
+    Da_sub   = tau_vib_sub * np.abs(u_sub * dTdx_sub) / T_sub
+
+    # -----------------------------------------------------------------------
+    # Step 3: Subsonic assembly — isentropic upstream, NE ODE near throat
+    # -----------------------------------------------------------------------
+    ne_mask = Da_sub > Da_threshold
+    x_ne    = None
+
+    if ne_mask.any():
+        # First (most-upstream) index where Da exceeds threshold
+        i_ne = int(np.where(ne_mask)[0][0])
+        x_ne = x_sub_arr[i_ne]
+
+        # Initial condition: isentropic equilibrium state at x_ne
+        y0_ne = [rho_sub[i_ne], u_sub[i_ne], T_sub[i_ne],
+                 evI_sub[i_ne], evII_sub[i_ne]]
+
+        n_ne     = max(n_points - i_ne, 50)
+        x_ne_pts = np.linspace(x_ne, -x_off, n_ne)
+
+        sol_ne = solve_ivp(rhs, [x_ne, -x_off], y0_ne,
+                           method='Radau', t_eval=x_ne_pts,
+                           rtol=1e-3, atol=atol_vec)
+
+        if sol_ne.success:
+            ne_x    = sol_ne.t
+            ne_rho  = sol_ne.y[0]
+            ne_u    = sol_ne.y[1]
+            ne_T    = sol_ne.y[2]
+            ne_evI  = sol_ne.y[3]
+            ne_evII = sol_ne.y[4]
+        else:
+            print(f"Warning: near-throat non-equilibrium subsonic ODE failed "
+                  f"({sol_ne.message}); using isentropic there instead.")
+            ne_x    = x_sub_arr[i_ne:]
+            ne_rho  = rho_sub[i_ne:]
+            ne_u    = u_sub[i_ne:]
+            ne_T    = T_sub[i_ne:]
+            ne_evI  = evI_sub[i_ne:]
+            ne_evII = evII_sub[i_ne:]
+
+        # Stitch isentropic (upstream) + non-equilibrium (near throat)
+        x_sub_f    = np.concatenate([x_sub_arr[:i_ne], ne_x])
+        rho_sub_f  = np.concatenate([rho_sub[:i_ne],   ne_rho])
+        u_sub_f    = np.concatenate([u_sub[:i_ne],     ne_u])
+        T_sub_f    = np.concatenate([T_sub[:i_ne],     ne_T])
+        evI_sub_f  = np.concatenate([evI_sub[:i_ne],   ne_evI])
+        evII_sub_f = np.concatenate([evII_sub[:i_ne],  ne_evII])
+
+        ev_I_throat  = float(ne_evI[-1])
+        ev_II_throat = float(ne_evII[-1])
+    else:
+        # Entire subsonic section well-equilibrated; pure isentropic
+        x_sub_f    = x_sub_arr
+        rho_sub_f  = rho_sub
+        u_sub_f    = u_sub
+        T_sub_f    = T_sub
+        evI_sub_f  = evI_sub
+        evII_sub_f = evII_sub
+
+        ev_I_throat  = float(evI_sub[-1])
+        ev_II_throat = float(evII_sub[-1])
+
+    # -----------------------------------------------------------------------
+    # Step 4: Supersonic section (x_off → L_d)
+    # Initial vibrational state propagated from near-throat subsonic ODE.
+    # -----------------------------------------------------------------------
+    AR_sup = float(area_fn(x_off)) / A_throat
+    M_sup  = mach_from_area_ratio(AR_sup, gp['gamma_f'], supersonic=True)
+    rho0, u0, T_sup_init = isentropic_state(T0, p0, M_sup, gp)
+
+    # Propagate ev through the throat gap (-x_off → +x_off) using the
+    # analytical solution to the Landau-Teller equation with average gap
+    # conditions.  For residence time Δt = 2·x_off / u_gap:
+    #   ev(+x_off) = ev_eq(T_gap) + [ev(-x_off) − ev_eq(T_gap)]·exp(−Δt/τ)
+    # Limits:
+    #   Da << 1 (fast relaxation, high p): exp→0, ev → ev_eq(T_gap) ≈ ev_eq(T_sup)
+    #   Da >> 1 (frozen, low p):           exp→1, ev stays at ev_I_throat
+    T_sub_end = float(T_sub_f[-1])
+    u_sub_end = float(u_sub_f[-1])
+    p_sub_end = float(rho_sub_f[-1]) * gp['R_mix'] * T_sub_end
+    p_sup_end = rho0 * gp['R_mix'] * T_sup_init
+
+    T_gap = 0.5 * (T_sub_end + T_sup_init)
+    u_gap = 0.5 * (u_sub_end + u0)
+    p_gap = 0.5 * (p_sub_end + p_sup_end)
+
+    # Use average conditions for relaxation rates, but target equilibrium at
+    # T_sup_init.  This means:
+    #   - Fast relaxation: ev_IC → ev_eq(T_sup) → zero source term at start ✓
+    #   - Frozen flow:     ev_IC → ev_throat     → carries subsonic value   ✓
+    tau_I_gap, tau_II_gap = relaxation_times(T_gap, X_CO2, X_N2, X_H2O, p_gap)
+    ev_I_eq_sup  = ev_I_eq(T_sup_init,  gp['Y_CO2'], gp['R_CO2'])
+    ev_II_eq_sup = ev_II_eq(T_sup_init, gp['Y_CO2'], gp['Y_N2'], gp['R_CO2'], gp['R_N2'])
+
+    dt_gap   = 2.0 * x_off / u_gap
+    decay_I  = np.exp(-dt_gap / tau_I_gap)
+    decay_II = np.exp(-dt_gap / tau_II_gap)
+
+    ev_I_IC  = ev_I_eq_sup  + (ev_I_throat  - ev_I_eq_sup)  * decay_I
+    ev_II_IC = ev_II_eq_sup + (ev_II_throat - ev_II_eq_sup) * decay_II
+
+    y0_sup = [rho0, u0, T_sup_init, ev_I_IC, ev_II_IC]
 
     x_sup = np.linspace(x_off, L_d, n_points)
     sol_sup = solve_ivp(
@@ -432,35 +566,16 @@ def solve_nozzle(X_CO2, X_N2, X_H2O, T0, p0,
     if not sol_sup.success:
         raise RuntimeError(f"Supersonic integration failed: {sol_sup.message}")
 
-    # --- Subsonic section: isentropic + vibrational equilibrium ---
-    # The converging section is treated as frozen-gamma isentropic flow with
-    # vibrational modes fully equilibrated at the local translational temperature.
-    x_sub_arr = np.linspace(-L_c, -x_off, n_points)
-    rho_sub  = np.empty(n_points)
-    u_sub    = np.empty(n_points)
-    T_sub    = np.empty(n_points)
-    evI_sub  = np.empty(n_points)
-    evII_sub = np.empty(n_points)
+    # -----------------------------------------------------------------------
+    # Step 5: Concatenate sections and compute derived quantities
+    # -----------------------------------------------------------------------
+    x_all    = np.concatenate([x_sub_f,    sol_sup.t])
+    rho_all  = np.concatenate([rho_sub_f,  sol_sup.y[0]])
+    u_all    = np.concatenate([u_sub_f,    sol_sup.y[1]])
+    T_all    = np.concatenate([T_sub_f,    sol_sup.y[2]])
+    evI_all  = np.concatenate([evI_sub_f,  sol_sup.y[3]])
+    evII_all = np.concatenate([evII_sub_f, sol_sup.y[4]])
 
-    for i, xi in enumerate(x_sub_arr):
-        AR_i = float(area_fn(xi)) / A_throat
-        M_i  = mach_from_area_ratio(AR_i, gp['gamma_f'], supersonic=False)
-        rho_i, u_i, T_i = isentropic_state(T0, p0, M_i, gp)
-        rho_sub[i]  = rho_i
-        u_sub[i]    = u_i
-        T_sub[i]    = T_i
-        evI_sub[i]  = ev_I_eq(T_i,  gp['Y_CO2'], gp['R_CO2'])
-        evII_sub[i] = ev_II_eq(T_i, gp['Y_CO2'], gp['Y_N2'], gp['R_CO2'], gp['R_N2'])
-
-    # Concatenate: subsonic(-L_c → -x_off) + supersonic(x_off → L_d)
-    x_all    = np.concatenate([x_sub_arr,  sol_sup.t])
-    rho_all  = np.concatenate([rho_sub,    sol_sup.y[0]])
-    u_all    = np.concatenate([u_sub,      sol_sup.y[1]])
-    T_all    = np.concatenate([T_sub,      sol_sup.y[2]])
-    evI_all  = np.concatenate([evI_sub,    sol_sup.y[3]])
-    evII_all = np.concatenate([evII_sub,   sol_sup.y[4]])
-
-    # Derived quantities
     p_all   = rho_all * gp['R_mix'] * T_all
     a_all   = np.sqrt(gp['gamma_f'] * gp['R_mix'] * T_all)
     M_all   = u_all / a_all
@@ -477,6 +592,7 @@ def solve_nozzle(X_CO2, X_N2, X_H2O, T0, p0,
         'ev_I_eq': evIeq_all, 'ev_II_eq': evIIeq_all,
         'gp': gp, 'A_throat': A_throat,
         'L_c': L_c, 'L_d': L_d,
+        'Da_sub': Da_sub, 'x_sub': x_sub_arr, 'x_ne': x_ne,
     }
 
 
@@ -525,7 +641,7 @@ def compute_vib_temperatures(res):
 
 def plot_results(res):
     """
-    Plot nozzle flow solution in a 6-panel figure.
+    Plot nozzle flow solution in a 7-panel figure.
 
     Parameters
     ----------
@@ -536,7 +652,10 @@ def plot_results(res):
     gp  = res['gp']
     A_t = res['A_throat']
 
-    fig, axes = plt.subplots(2, 3, figsize=(14, 8))
+    # Compute vibrational temperatures once for reuse in multiple panels.
+    T_vI, T_vII = compute_vib_temperatures(res)
+
+    fig, axes = plt.subplots(3, 3, figsize=(14, 11))
     fig.suptitle('Quasi-1D Nozzle Flow with Vibrational Non-Equilibrium', fontsize=13)
 
     ax = axes[0, 0]
@@ -555,7 +674,6 @@ def plot_results(res):
     ax.set_title('Mach Number')
 
     ax = axes[0, 2]
-    T_vI, T_vII = compute_vib_temperatures(res)
     ax.plot(x, res['T'], 'r-',  label='T (tr-rot)')
     ax.plot(x, T_vI,     'g--', label='T_vI')
     ax.plot(x, T_vII,    'm--', label='T_vII')
@@ -589,6 +707,97 @@ def plot_results(res):
     ax.set_ylabel('Vibrational energy [J/kg]')
     ax.set_title('Vibrational Energies')
     ax.legend(fontsize=8)
+
+    # -----------------------------------------------------------------------
+    # Shared quantities for panels 7–9
+    #
+    # Upper laser level: CO₂ (00°1) — one quantum of ν₃ (Mode II, T_vII)
+    # Lower laser level: CO₂ (10°0) — one quantum of ν₁ (Mode I,  T_vI)
+    #
+    # For a harmonic oscillator with temperature T_v, the fractional population
+    # of state n is  P(n) = (1 − exp(−θ/T_v)) · exp(−n·θ/T_v).
+    # Let  a = exp(−θ_V1/T_vI),  b = exp(−θ_V2/T_vI),  c = exp(−θ_V3/T_vII).
+    # Then N(00°1)/N_CO2 = (1−a)(1−b)(1−c)·c
+    #      N(10°0)/N_CO2 = (1−a)·a·(1−b)·(1−c)
+    # -----------------------------------------------------------------------
+    with np.errstate(invalid='ignore', over='ignore'):
+        a = np.exp(-THETA_V1 / T_vI)
+        b = np.exp(-THETA_V2 / T_vI)
+        c = np.exp(-THETA_V3 / T_vII)
+
+        # Population ratio  R = N(00°1)/N(10°0) = c/a = exp(θ_V1/T_vI − θ_V3/T_vII)
+        R = np.where(np.isfinite(a) & np.isfinite(c), c / a, np.nan)
+
+        # Population difference per CO₂ molecule
+        pop_diff = np.where(
+            np.isfinite(a) & np.isfinite(b) & np.isfinite(c),
+            (1 - a) * (1 - b) * (1 - c) * (c - a),
+            np.nan,
+        )
+
+    # Inversion threshold for T_vII given the local T_vI:
+    #   N001 = N100  ↔  c = a  ↔  θ_V3/T_vII = θ_V1/T_vI
+    #   ↔  T_vII_thresh = T_vI · θ_V3/θ_V1
+    T_vII_thresh = np.where(np.isfinite(T_vI), T_vI * (THETA_V3 / THETA_V1), np.nan)
+    ev_II_thresh = np.array([
+        ev_II_eq(max(float(Tv), 1.0), gp['Y_CO2'], gp['Y_N2'], gp['R_CO2'], gp['R_N2'])
+        if np.isfinite(Tv) else np.nan
+        for Tv in T_vII_thresh
+    ])
+
+    # Available laser energy [J/kg]: vibrational energy above the inversion
+    # threshold, scaled by the CO₂ GDL quantum efficiency η_q = 0.409.
+    ETA_Q = 0.409
+    E_laser = np.where(
+        np.isfinite(ev_II_thresh),
+        np.maximum(0.0, res['ev_II'] - ev_II_thresh) * ETA_Q,
+        np.nan,
+    )
+
+    # -----------------------------------------------------------------------
+    # Panel 7: Population ratio N(00°1) / N(10°0)
+    # -----------------------------------------------------------------------
+    ax = axes[2, 0]
+    ax.plot(x, R, color='purple')
+    ax.axhline(1.0, color='red', linestyle='--', linewidth=1.2,
+               label='Inversion threshold (R = 1)')
+    ax.axvline(0, color='gray', linestyle='--', linewidth=0.8)
+    inv_mask = np.where(np.isfinite(R), R > 1.0, False)
+    if inv_mask.any():
+        ax.fill_between(x, 0, np.where(inv_mask, R, np.nan),
+                        color='red', alpha=0.15, label='Population inversion')
+    ax.set_yscale('log')
+    ax.set_xlabel('x [m]')
+    ax.set_ylabel('N(00°1) / N(10°0)')
+    ax.set_title('CO₂ Laser Population Ratio')
+    ax.legend(fontsize=8)
+
+    # -----------------------------------------------------------------------
+    # Panel 8: Population difference (N001 − N100) / N_CO2
+    # -----------------------------------------------------------------------
+    ax = axes[2, 1]
+    ax.plot(x, pop_diff, color='darkorange')
+    ax.axhline(0.0, color='red', linestyle='--', linewidth=1.2,
+               label='Zero inversion')
+    ax.axvline(0, color='gray', linestyle='--', linewidth=0.8)
+    inv_mask2 = np.where(np.isfinite(pop_diff), pop_diff > 0, False)
+    if inv_mask2.any():
+        ax.fill_between(x, 0, np.where(inv_mask2, pop_diff, np.nan),
+                        color='red', alpha=0.15, label='Population inversion')
+    ax.set_xlabel('x [m]')
+    ax.set_ylabel('(N001 − N100) / N_CO₂')
+    ax.set_title('Population Inversion Density')
+    ax.legend(fontsize=8)
+
+    # -----------------------------------------------------------------------
+    # Panel 9: Available laser energy
+    # -----------------------------------------------------------------------
+    ax = axes[2, 2]
+    ax.plot(x, E_laser / 1e3, color='darkgreen')
+    ax.axvline(0, color='gray', linestyle='--', linewidth=0.8)
+    ax.set_xlabel('x [m]')
+    ax.set_ylabel('Available laser energy [kJ/kg]')
+    ax.set_title(f'Available Laser Energy (η_q = {ETA_Q})')
 
     fig.tight_layout()
     plt.show()
