@@ -291,9 +291,54 @@ The following issues were identified and corrected in this version:
 
 ---
 
+## Project Structure
+
+```
+GasDynamicSimulator/
+├── solver.py          # Core physics: ODE system, relaxation times, geometry, plotting
+├── combustion.py      # Cantera HP-equilibrium combustion helper
+├── run_gdl.py         # Unified CLI driver — loads a TOML config and runs the simulation
+├── configs/
+│   ├── anderson1976.toml   # Direct reservoir conditions (electrically-heated CO₂-N₂-H₂O)
+│   └── itaya1997.toml      # Combustion reservoir (lean CH₄-air, Cantera equilibrium)
+└── pyproject.toml     # Project dependencies (managed with uv)
+```
+
+### Running a simulation
+
+```bash
+python run_gdl.py configs/anderson1976.toml
+python run_gdl.py configs/itaya1997.toml
+```
+
+### Config file format
+
+Each `.toml` file has four sections:
+
+| Section    | Purpose |
+|------------|---------|
+| `[gas]`    | Reservoir conditions — either `mode = "direct"` (specify T₀, p₀, mole fractions) or `mode = "combustion"` (Cantera HP equilibrium from fuel/φ/p₀) |
+| `[nozzle]` | Planar-slit wedge geometry: throat dimensions, exit area ratio, half-angle |
+| `[duct]`   | Optional straight constant-area duct appended after the nozzle exit |
+| `[solver]` | Numerical parameters: grid points, throat offset fraction, Damköhler threshold |
+
+---
+
 ## Dependencies
 
 - `numpy`
 - `scipy` (specifically `scipy.integrate.solve_ivp`)
 - `cantera` (for combustion stoichiometry / mole fractions)
 - `matplotlib` (for post-processing / visualization)
+
+---
+
+## References
+
+1. **Anderson, J. D. Jr.** (1976). *Gasdynamic Lasers: An Introduction*. Academic Press.
+   — Primary source for the two-temperature vibrational non-equilibrium model, Millikan–White relaxation time correlations, and CO₂ GDL nozzle design methodology reproduced in `anderson1976.toml`.
+   https://www.sciencedirect.com/book/monograph/9780120569502/gasdynamic-lasers-an-introduction
+
+2. **Itaya, Y. et al.** (1997). Gasdynamic laser pumped by hydrocarbon combustion gases. *Proc. SPIE 3092*.
+   — Experimental study of a combustion-driven GDL using lean CH₄-air products; basis for the conditions in `itaya1997.toml`.
+   https://doi.org/10.1117/12.270106

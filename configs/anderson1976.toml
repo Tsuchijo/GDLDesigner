@@ -1,0 +1,28 @@
+[run]
+title = "Anderson (1976) — CO₂-N₂ Gasdynamic Laser"
+
+[gas]
+# Direct reservoir conditions: electrically-heated CO₂-N₂-H₂O mixture.
+# Ref: J.D. Anderson Jr., "Gasdynamic Lasers: An Introduction" (1976).
+mode   = "direct"
+X_CO2  = 0.10
+X_N2   = 0.89
+X_H2O  = 0.01
+T0_K   = 1500.0    # Reservoir temperature [K]
+p0_atm = 10.0      # Reservoir pressure [atm]
+
+[nozzle]
+# Planar slit nozzle: only height expands, width is constant.
+throat_width_m   = 0.010     # 10 mm (constant, major axis)
+throat_height_m  = 0.001     # 1 mm at throat (minor axis) → A* = 10 mm²
+area_ratio_exit  = 23.69     # Matches Anderson's geometry
+area_ratio_inlet = 3.0
+half_angle_deg   = 15.0
+
+[duct]
+length_m = 0.0               # No downstream duct
+
+[solver]
+n_points      = 500
+x_offset_frac = 0.01
+Da_threshold  = 1e-12

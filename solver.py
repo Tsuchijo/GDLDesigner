@@ -20,6 +20,12 @@ import matplotlib.pyplot as plt
 # ---------------------------------------------------------------------------
 
 R_UNIV = 8314.46        # Universal gas constant [J/(kmol·K)]
+N_AV   = 6.02214076e23  # Avogadro's number [mol^-1]
+
+# CO₂ 10.6 µm stimulated emission cross-section (Doppler-broadened, line centre)
+# σ(T) = SIGMA_CO2_REF * sqrt(SIGMA_T_REF / T)
+SIGMA_CO2_REF = 3.0e-22   # [m²] at T_ref
+SIGMA_T_REF   = 300.0     # [K]
 
 M_CO2 = 44.01           # Molar mass CO2 [kg/kmol]
 M_N2  = 28.014          # Molar mass N2  [kg/kmol]
@@ -211,29 +217,30 @@ def make_parabolic_nozzle(A_throat, A_exit, L):
     return area_fn, darea_dx_fn
 
 
-def make_wedge_nozzle(A_throat, area_ratio_exit, half_angle_deg,
-                      area_ratio_inlet=None, x_c=None):
+def make_wedge_nozzle(throat_width, throat_height, half_angle_deg,
+                      area_ratio_exit, area_ratio_inlet=None, x_c=None):
     """
-    Create a planar (2D) wedge nozzle with a linear area profile.
+    Create a planar wedge nozzle where only the minor axis (height) expands.
+
+    The major axis (width) is constant along the entire nozzle.  This models
+    a 2-D slit nozzle with rectangular cross-section:
+        A(x) = width * h(x),   width = throat_width = constant.
 
     The area profile is piecewise:
-      - Quadratic near the throat (|x| ≤ x_c): A = A* + (k/2x_c)*x², zero slope
-        at x=0, C1-continuous junction at x=±x_c (no kink in dA/dx).
-      - Linear beyond (|x| > x_c):             A = A* + k*(|x| - x_c/2)
-
-    The constant area slope k = 2 * sqrt(A_throat) * tan(half_angle_deg) is set
-    from a planar (slab) geometry with square throat cross-section.
+      - Quadratic near the throat (|x| <= x_c): smooth blend, zero dA/dx at x=0.
+      - Linear beyond (|x| > x_c):  constant dA/dx = k = 2*width*tan(half_angle).
 
     Parameters
     ----------
-    A_throat         : float - throat cross-sectional area [m^2]
-    area_ratio_exit  : float - A_exit / A_throat
-    half_angle_deg   : float - half-angle of the linear wall section [deg]
+    throat_width     : float - constant (major axis) dimension [m]
+    throat_height    : float - minor axis dimension at the throat [m]
+    half_angle_deg   : float - half-angle of the diverging walls [deg]
+    area_ratio_exit  : float - A_exit / A_throat  (= h_exit / throat_height)
     area_ratio_inlet : float or None - A_inlet / A_throat. If None, the
-                       converging section mirrors the diverging (symmetric).
-    x_c              : float or None - axial distance where quadratic meets
-                       linear [m]. Defaults to half the characteristic throat
-                       dimension sqrt(A_throat)/2.
+                       converging section mirrors the diverging section.
+    x_c              : float or None - axial distance where the quadratic
+                       blend meets the linear section [m]. Defaults to
+                       throat_height / 2.
 
     Returns
     -------
@@ -242,16 +249,16 @@ def make_wedge_nozzle(A_throat, area_ratio_exit, half_angle_deg,
     L_c         : float - converging half-length (inlet at x = -L_c) [m]
     L_d         : float - diverging half-length (exit  at x = +L_d) [m]
     """
+    A_throat  = throat_width * throat_height
     tan_theta = np.tan(np.deg2rad(half_angle_deg))
-    h_star    = np.sqrt(A_throat)          # characteristic throat dimension [m]
+
+    # Only height expands; rate of area change equals width * 2*tan(theta)
+    k = 2.0 * throat_width * tan_theta      # dA/dx in linear section [m²/m]
 
     if x_c is None:
-        x_c = h_star / 2.0                # blend over half the throat width
+        x_c = throat_height / 2.0           # blend zone ≈ half the throat height
 
-    k = 2.0 * h_star * tan_theta          # constant dA/dx in linear section [m²/m]
-
-    # Length of each section derived from area ratio
-    # A* + k*(L - x_c/2) = A* * AR  →  L = A*(AR-1)/k + x_c/2
+    # Length of each section from A* + k*(L - x_c/2) = A* * AR
     L_d = A_throat * (area_ratio_exit - 1.0) / k + x_c / 2.0
     if area_ratio_inlet is None:
         L_c = L_d
@@ -270,12 +277,11 @@ def make_wedge_nozzle(A_throat, area_ratio_exit, half_angle_deg,
     def darea_dx_fn(x):
         x   = np.asarray(x, dtype=float)
         ax  = np.abs(x)
-        sgn = np.sign(x)          # 0 at x=0 → dA/dx = 0 at throat ✓
+        sgn = np.sign(x)
         dA_dax = np.where(ax <= x_c, (k / x_c) * ax, k)
         return dA_dax * sgn
 
     return area_fn, darea_dx_fn, L_c, L_d
-
 
 # ---------------------------------------------------------------------------
 # ODE right-hand side
@@ -641,103 +647,45 @@ def compute_vib_temperatures(res):
 
 def plot_results(res):
     """
-    Plot nozzle flow solution in a 7-panel figure.
+    Engineering summary plot for the GDL nozzle flow.
+
+    Six panels:
+      [0,0] Nozzle geometry (A/A*)
+      [0,1] Static pressure [kPa]
+      [0,2] Flow velocity [m/s] + Mach number (secondary axis)
+      [1,0] Total extractable laser power [kW]  (E_laser × ṁ)
+      [1,1] Small signal gain g₀ [cm⁻¹]
+      [1,2] Key metrics summary
 
     Parameters
     ----------
     res : dict
-        Output from solve_nozzle().
+        Output from solve_nozzle() or merge_results().
     """
     x   = res['x']
+    x_cm = x * 100.0          # [cm] for all axes
     gp  = res['gp']
     A_t = res['A_throat']
+    x_nozzle_exit = res.get('x_nozzle_exit', None)
 
-    # Compute vibrational temperatures once for reuse in multiple panels.
     T_vI, T_vII = compute_vib_temperatures(res)
 
-    fig, axes = plt.subplots(3, 3, figsize=(14, 11))
-    fig.suptitle('Quasi-1D Nozzle Flow with Vibrational Non-Equilibrium', fontsize=13)
-
-    ax = axes[0, 0]
-    ax.plot(x, res['area'] / A_t, 'k-')
-    ax.axvline(0, color='gray', linestyle='--', linewidth=0.8)
-    ax.set_xlabel('x [m]')
-    ax.set_ylabel('A / A*')
-    ax.set_title('Nozzle Area Profile')
-
-    ax = axes[0, 1]
-    ax.plot(x, res['M'], 'b-')
-    ax.axhline(1.0, color='gray', linestyle='--', linewidth=0.8)
-    ax.axvline(0, color='gray', linestyle='--', linewidth=0.8)
-    ax.set_xlabel('x [m]')
-    ax.set_ylabel('Mach number')
-    ax.set_title('Mach Number')
-
-    ax = axes[0, 2]
-    ax.plot(x, res['T'], 'r-',  label='T (tr-rot)')
-    ax.plot(x, T_vI,     'g--', label='T_vI')
-    ax.plot(x, T_vII,    'm--', label='T_vII')
-    ax.axvline(0, color='gray', linestyle='--', linewidth=0.8)
-    ax.set_xlabel('x [m]')
-    ax.set_ylabel('Temperature [K]')
-    ax.set_title('Temperatures')
-    ax.legend(fontsize=8)
-
-    ax = axes[1, 0]
-    ax.plot(x, res['p'] / 1e3, 'b-')
-    ax.axvline(0, color='gray', linestyle='--', linewidth=0.8)
-    ax.set_xlabel('x [m]')
-    ax.set_ylabel('Pressure [kPa]')
-    ax.set_title('Static Pressure')
-
-    ax = axes[1, 1]
-    ax.plot(x, res['u'], 'g-')
-    ax.axvline(0, color='gray', linestyle='--', linewidth=0.8)
-    ax.set_xlabel('x [m]')
-    ax.set_ylabel('Velocity [m/s]')
-    ax.set_title('Flow Velocity')
-
-    ax = axes[1, 2]
-    ax.plot(x, res['ev_I'],     'b-',  label='ev_I')
-    ax.plot(x, res['ev_I_eq'],  'b--', label='ev_I (eq)', alpha=0.6)
-    ax.plot(x, res['ev_II'],    'r-',  label='ev_II')
-    ax.plot(x, res['ev_II_eq'], 'r--', label='ev_II (eq)', alpha=0.6)
-    ax.axvline(0, color='gray', linestyle='--', linewidth=0.8)
-    ax.set_xlabel('x [m]')
-    ax.set_ylabel('Vibrational energy [J/kg]')
-    ax.set_title('Vibrational Energies')
-    ax.legend(fontsize=8)
-
     # -----------------------------------------------------------------------
-    # Shared quantities for panels 7–9
-    #
-    # Upper laser level: CO₂ (00°1) — one quantum of ν₃ (Mode II, T_vII)
-    # Lower laser level: CO₂ (10°0) — one quantum of ν₁ (Mode I,  T_vI)
-    #
-    # For a harmonic oscillator with temperature T_v, the fractional population
-    # of state n is  P(n) = (1 − exp(−θ/T_v)) · exp(−n·θ/T_v).
-    # Let  a = exp(−θ_V1/T_vI),  b = exp(−θ_V2/T_vI),  c = exp(−θ_V3/T_vII).
-    # Then N(00°1)/N_CO2 = (1−a)(1−b)(1−c)·c
-    #      N(10°0)/N_CO2 = (1−a)·a·(1−b)·(1−c)
+    # Derived laser quantities
     # -----------------------------------------------------------------------
+    ETA_Q = 0.409  # CO₂ GDL quantum efficiency (10.6 µm / photon energy ratio)
+
+    # Population Boltzmann factors
     with np.errstate(invalid='ignore', over='ignore'):
-        a = np.exp(-THETA_V1 / T_vI)
-        b = np.exp(-THETA_V2 / T_vI)
-        c = np.exp(-THETA_V3 / T_vII)
+        Tv1_safe = np.where(np.isfinite(T_vI)  & (T_vI  > 0), T_vI,  1.0)
+        Tv2_safe = np.where(np.isfinite(T_vII) & (T_vII > 0), T_vII, 1.0)
+        a = np.exp(-THETA_V1 / Tv1_safe)
+        b = np.exp(-THETA_V2 / Tv1_safe)
+        c = np.exp(-THETA_V3 / Tv2_safe)
+        finite = np.isfinite(T_vI) & np.isfinite(T_vII)
+        pop_diff = np.where(finite, (1 - a) * (1 - b) * (1 - c) * (c - a), np.nan)
 
-        # Population ratio  R = N(00°1)/N(10°0) = c/a = exp(θ_V1/T_vI − θ_V3/T_vII)
-        R = np.where(np.isfinite(a) & np.isfinite(c), c / a, np.nan)
-
-        # Population difference per CO₂ molecule
-        pop_diff = np.where(
-            np.isfinite(a) & np.isfinite(b) & np.isfinite(c),
-            (1 - a) * (1 - b) * (1 - c) * (c - a),
-            np.nan,
-        )
-
-    # Inversion threshold for T_vII given the local T_vI:
-    #   N001 = N100  ↔  c = a  ↔  θ_V3/T_vII = θ_V1/T_vI
-    #   ↔  T_vII_thresh = T_vI · θ_V3/θ_V1
+    # Inversion threshold: T_vII such that N001 = N100  →  T_vII* = T_vI · θ_V3/θ_V1
     T_vII_thresh = np.where(np.isfinite(T_vI), T_vI * (THETA_V3 / THETA_V1), np.nan)
     ev_II_thresh = np.array([
         ev_II_eq(max(float(Tv), 1.0), gp['Y_CO2'], gp['Y_N2'], gp['R_CO2'], gp['R_N2'])
@@ -745,59 +693,121 @@ def plot_results(res):
         for Tv in T_vII_thresh
     ])
 
-    # Available laser energy [J/kg]: vibrational energy above the inversion
-    # threshold, scaled by the CO₂ GDL quantum efficiency η_q = 0.409.
-    ETA_Q = 0.409
+    # Specific laser energy [J/kg]
     E_laser = np.where(
         np.isfinite(ev_II_thresh),
         np.maximum(0.0, res['ev_II'] - ev_II_thresh) * ETA_Q,
         np.nan,
     )
 
+    # Mass flow rate [kg/s] — constant along x; average to suppress numerical noise
+    mdot = float(np.mean(res['rho'] * res['u'] * res['area']))
+
+    # Total extractable laser power [W]
+    P_laser = E_laser * mdot
+
+    # Small signal gain [cm⁻¹]
+    # CO₂ number density [m⁻³]:  n_CO2 = ρ · Y_CO2 · N_A / M_CO2[kg/mol]
+    M_CO2_kg = M_CO2 / 1000.0          # kg/kmol → kg/mol
+    n_CO2 = res['rho'] * gp['Y_CO2'] * N_AV / M_CO2_kg
+
+    # Cross-section: Doppler-broadened, σ ∝ 1/√T
+    sigma = SIGMA_CO2_REF * np.sqrt(SIGMA_T_REF / np.maximum(res['T'], 1.0))
+
+    delta_N = n_CO2 * np.where(np.isfinite(pop_diff), pop_diff, 0.0)
+    g0_m    = sigma * delta_N                        # [m⁻¹]
+    g0      = np.where(np.isfinite(pop_diff), g0_m / 100.0, np.nan)  # [cm⁻¹]
+
+    inv_mask = np.where(np.isfinite(g0), g0 > 0, False)
+
     # -----------------------------------------------------------------------
-    # Panel 7: Population ratio N(00°1) / N(10°0)
+    # Helper: add standard vertical markers to an axis
     # -----------------------------------------------------------------------
-    ax = axes[2, 0]
-    ax.plot(x, R, color='purple')
-    ax.axhline(1.0, color='red', linestyle='--', linewidth=1.2,
-               label='Inversion threshold (R = 1)')
-    ax.axvline(0, color='gray', linestyle='--', linewidth=0.8)
-    inv_mask = np.where(np.isfinite(R), R > 1.0, False)
-    if inv_mask.any():
-        ax.fill_between(x, 0, np.where(inv_mask, R, np.nan),
-                        color='red', alpha=0.15, label='Population inversion')
+    def mark_ax(ax):
+        ax.axvline(0, color='gray', linestyle='--', linewidth=0.8)
+        if x_nozzle_exit is not None:
+            ax.axvline(x_nozzle_exit * 100, color='darkorange',
+                       linestyle=':', linewidth=1.2)
+
+    # -----------------------------------------------------------------------
+    # Figure
+    # -----------------------------------------------------------------------
+    fig, axes = plt.subplots(2, 3, figsize=(14, 7))
+    fig.suptitle('Gasdynamic Laser — Engineering Summary', fontsize=13)
+
+    # --- [0,0] Geometry ---
+    ax = axes[0, 0]
+    ax.plot(x_cm, res['area'] / A_t, 'k-', linewidth=1.5)
+    mark_ax(ax)
+    ax.set_xlabel('x [cm]')
+    ax.set_ylabel('A / A*')
+    ax.set_title('Nozzle Geometry')
+
+    # --- [0,1] Pressure ---
+    ax = axes[0, 1]
+    ax.plot(x_cm, res['p'] / 1e3, 'steelblue', linewidth=1.5)
+    ax.axhline(101.325, color='gray', linestyle=':', linewidth=1.0, label='1 atm')
+    ax.legend(fontsize=8)
+    mark_ax(ax)
     ax.set_yscale('log')
-    ax.set_xlabel('x [m]')
-    ax.set_ylabel('N(00°1) / N(10°0)')
-    ax.set_title('CO₂ Laser Population Ratio')
-    ax.legend(fontsize=8)
+    ax.set_xlabel('x [cm]')
+    ax.set_ylabel('Static pressure [kPa]')
+    ax.set_title('Pressure')
 
-    # -----------------------------------------------------------------------
-    # Panel 8: Population difference (N001 − N100) / N_CO2
-    # -----------------------------------------------------------------------
-    ax = axes[2, 1]
-    ax.plot(x, pop_diff, color='darkorange')
-    ax.axhline(0.0, color='red', linestyle='--', linewidth=1.2,
-               label='Zero inversion')
-    ax.axvline(0, color='gray', linestyle='--', linewidth=0.8)
-    inv_mask2 = np.where(np.isfinite(pop_diff), pop_diff > 0, False)
-    if inv_mask2.any():
-        ax.fill_between(x, 0, np.where(inv_mask2, pop_diff, np.nan),
-                        color='red', alpha=0.15, label='Population inversion')
-    ax.set_xlabel('x [m]')
-    ax.set_ylabel('(N001 − N100) / N_CO₂')
-    ax.set_title('Population Inversion Density')
-    ax.legend(fontsize=8)
+    # --- [0,2] Velocity + Mach (twin axes) ---
+    ax = axes[0, 2]
+    color_u = 'tab:green'
+    color_M = 'tab:olive'
+    ax.plot(x_cm, res['u'], color=color_u, linewidth=1.5)
+    ax.set_xlabel('x [cm]')
+    ax.set_ylabel('Velocity [m/s]', color=color_u)
+    ax.tick_params(axis='y', labelcolor=color_u)
+    ax2 = ax.twinx()
+    ax2.plot(x_cm, res['M'], color=color_M, linewidth=1.5, linestyle='--')
+    ax2.axhline(1.0, color='gray', linestyle=':', linewidth=0.8)
+    ax2.set_ylabel('Mach number', color=color_M)
+    ax2.tick_params(axis='y', labelcolor=color_M)
+    mark_ax(ax)
+    ax.set_title('Velocity / Mach')
 
-    # -----------------------------------------------------------------------
-    # Panel 9: Available laser energy
-    # -----------------------------------------------------------------------
-    ax = axes[2, 2]
-    ax.plot(x, E_laser / 1e3, color='darkgreen')
-    ax.axvline(0, color='gray', linestyle='--', linewidth=0.8)
-    ax.set_xlabel('x [m]')
-    ax.set_ylabel('Available laser energy [kJ/kg]')
-    ax.set_title(f'Available Laser Energy (η_q = {ETA_Q})')
+    # --- [1,0] Total extractable laser power ---
+    ax = axes[1, 0]
+    ax.plot(x_cm, P_laser / 1e3, 'crimson', linewidth=1.5)
+    if inv_mask.any():
+        ax.fill_between(x_cm,
+                        np.where(inv_mask, P_laser / 1e3, np.nan),
+                        alpha=0.2, color='crimson')
+    mark_ax(ax)
+    ax.set_xlabel('x [cm]')
+    ax.set_ylabel('Extractable power [kW]')
+    ax.set_title(f'Total Extractable Laser Power  (ṁ = {mdot*1e3:.2f} g/s,  η_q = {ETA_Q})')
+    ax.set_ylim(bottom=0)
+
+    # --- [1,1] Small signal gain (positive only) ---
+    ax = axes[1, 1]
+    g0_pos = np.where(inv_mask, g0, np.nan)
+    if inv_mask.any():
+        ax.plot(x_cm, g0_pos, color='purple', linewidth=1.5)
+        ax.fill_between(x_cm, g0_pos, alpha=0.2, color='purple')
+    else:
+        ax.text(0.5, 0.5, 'No inversion', transform=ax.transAxes,
+                ha='center', va='center', color='gray', fontsize=10)
+    mark_ax(ax)
+    ax.set_ylim(bottom=0)
+    ax.set_xlabel('x [cm]')
+    ax.set_ylabel('Small signal gain g₀ [cm⁻¹]')
+    ax.set_title('Small Signal Gain  (σ ∝ 1/√T, Doppler)')
+
+    # --- [1,2] Temperatures ---
+    ax = axes[1, 2]
+    ax.plot(x_cm, res['T'], color='tab:red',     linewidth=1.5, label='T (tr-rot)')
+    ax.plot(x_cm, T_vI,    color='tab:green',    linewidth=1.5, linestyle='--', label='T_vI  (CO₂ ν₁+ν₂)')
+    ax.plot(x_cm, T_vII,   color='tab:purple',   linewidth=1.5, linestyle='--', label='T_vII (CO₂ ν₃+N₂)')
+    mark_ax(ax)
+    ax.set_xlabel('x [cm]')
+    ax.set_ylabel('Temperature [K]')
+    ax.set_title('Temperatures')
+    ax.legend(fontsize=8)
 
     fig.tight_layout()
     plt.show()

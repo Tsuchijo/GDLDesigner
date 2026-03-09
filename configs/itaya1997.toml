@@ -1,0 +1,31 @@
+[run]
+title = "Itaya (1997) — CH₄-Air Combustion GDL"
+
+[gas]
+# Cantera adiabatic HP combustion: lean CH₄-air products as GDL reservoir.
+# Lean mixture (φ < 1) maximises N₂ fraction, enhancing vibrational pumping.
+# Ref: Itaya et al. (1997), gasdynamic laser from hydrocarbon combustion.
+mode        = "combustion"
+fuel        = "CH4"
+phi         = 0.9
+p0_atm      = 11.0
+T_preheat_K = 300.0
+mechanism   = "gri30.yaml"   # GRI-Mech 3.0 covers C1–C3 fuels
+
+[nozzle]
+# Planar slit: 1 mm × 10 mm throat → 25 mm × 10 mm exit
+throat_width_m   = 0.010
+throat_height_m  = 0.001
+area_ratio_exit  = 25.0
+area_ratio_inlet = 3.0
+half_angle_deg   = 15.0
+
+[duct]
+# Straight constant-area section to observe continued vibrational relaxation.
+length_m = 0.10
+n_points = 300
+
+[solver]
+n_points      = 500
+x_offset_frac = 0.01
+Da_threshold  = 1e-12
