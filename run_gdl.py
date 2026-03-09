@@ -36,10 +36,12 @@ def load_config(path: str) -> dict:
 
 def resolve_gas(gas_cfg: dict):
     """
-    Read the [gas] section and return (T0, X_CO2, X_N2, X_H2O, p0_Pa).
+    Read the [gas] section and return (T0, X_CO2, X_N2, X_H2O, p0_Pa, gas_meta).
 
     mode = "direct"     → values taken directly from the TOML
     mode = "combustion" → Cantera HP equilibrium combustion
+
+    gas_meta carries mode-specific info used by the performance summary.
     """
     mode  = gas_cfg.get('mode', 'direct')
     p0_Pa = float(gas_cfg['p0_atm']) * 101325.0
@@ -57,7 +59,8 @@ def resolve_gas(gas_cfg: dict):
         X_H2O /= X_sum
         print(f'Gas (direct):  T0 = {T0:.0f} K,  p0 = {gas_cfg["p0_atm"]:.1f} atm')
         print(f'  X_CO2 = {X_CO2:.4f}   X_N2 = {X_N2:.4f}   X_H2O = {X_H2O:.4f}')
-        return T0, X_CO2, X_N2, X_H2O, p0_Pa
+        gas_meta = {'mode': 'direct'}
+        return T0, X_CO2, X_N2, X_H2O, p0_Pa, gas_meta
 
     if mode == 'combustion':
         from combustion import run_combustion, print_combustion_summary
@@ -65,11 +68,13 @@ def resolve_gas(gas_cfg: dict):
         phi       = float(gas_cfg['phi'])
         T_preheat = float(gas_cfg.get('T_preheat_K', 300.0))
         mechanism = gas_cfg.get('mechanism', 'gri30.yaml')
-        T0, X_CO2, X_N2, X_H2O, X_full, X_other = run_combustion(
+        T0, X_CO2, X_N2, X_H2O, X_full, X_other, Y_fuel, Y_oxidizer = run_combustion(
             fuel, phi, p0_Pa, T_preheat, mechanism)
         print_combustion_summary(fuel, phi, gas_cfg['p0_atm'], T0,
                                  X_CO2, X_N2, X_H2O, X_full, X_other)
-        return T0, X_CO2, X_N2, X_H2O, p0_Pa
+        gas_meta = {'mode': 'combustion', 'fuel': fuel,
+                    'Y_fuel': Y_fuel, 'Y_oxidizer': Y_oxidizer}
+        return T0, X_CO2, X_N2, X_H2O, p0_Pa, gas_meta
 
     raise ValueError(f"Unknown [gas] mode {mode!r}. Use 'direct' or 'combustion'.")
 
@@ -163,8 +168,9 @@ def compute_laser_metrics(results):
     }
 
 
-def print_run_summary(results, metrics, x_nozzle_exit=None):
+def print_run_summary(results, metrics, gas_meta, x_nozzle_exit=None):
     x, M   = results['x'], results['M']
+    gp     = results['gp']
     has_duct = x_nozzle_exit is not None
 
     print('\n' + '=' * 62)
@@ -175,6 +181,9 @@ def print_run_summary(results, metrics, x_nozzle_exit=None):
         print(f'  Duct end:     x = {x[-1]*100:.1f} cm,  M = {M[-1]:.2f}')
     else:
         print(f'  Nozzle exit:  x = {x[-1]*100:.1f} cm,  M = {M[-1]:.2f}')
+
+    p_exit_atm = results['p'][-1] / 101325.0
+    print(f'  Exit pressure  = {p_exit_atm:.4f} atm  ({results["p"][-1]:.1f} Pa)')
 
     print(f'  End T (tr-rot) = {results["T"][-1]:.0f} K')
     print(f'  End T_vI       = {metrics["T_vI_exit"]:.0f} K  (CO₂ ν₁+ν₂)')
@@ -193,8 +202,25 @@ def print_run_summary(results, metrics, x_nozzle_exit=None):
 
     seg = results['rho'] * results['u'] * results['area']
     if has_duct:
-        seg = seg[x <= x_nozzle_exit]
-    print(f'  Mass-flow error  = {(seg.max()-seg.min())/seg.mean():.2e}')
+        seg_nozzle = seg[x <= x_nozzle_exit]
+    else:
+        seg_nozzle = seg
+    mdot = float(seg_nozzle.mean())
+    print(f'  Mass-flow error  = {(seg_nozzle.max()-seg_nozzle.min())/seg_nozzle.mean():.2e}')
+
+    print(f'  Total mass flow  = {mdot*1e3:.4f} g/s')
+    if gas_meta['mode'] == 'direct':
+        print(f'  Mass flow breakdown (direct):')
+        print(f'    CO₂  = {gp["Y_CO2"] * mdot * 1e3:.4f} g/s')
+        print(f'    N₂   = {gp["Y_N2"]  * mdot * 1e3:.4f} g/s')
+        print(f'    H₂O  = {gp["Y_H2O"] * mdot * 1e3:.4f} g/s')
+    else:
+        fuel_name = gas_meta['fuel']
+        Y_fuel    = gas_meta['Y_fuel']
+        Y_ox      = gas_meta['Y_oxidizer']
+        print(f'  Mass flow breakdown (combustion):')
+        print(f'    Fuel ({fuel_name}) = {Y_fuel * mdot * 1e3:.4f} g/s')
+        print(f'    Oxidizer (air)     = {Y_ox   * mdot * 1e3:.4f} g/s')
     print('=' * 62)
 
 
@@ -212,7 +238,7 @@ def main():
     print(f'\n{"=" * 62}\n{title}\n{"=" * 62}')
 
     # 1. Gas initial conditions
-    T0, X_CO2, X_N2, X_H2O, p0_Pa = resolve_gas(cfg['gas'])
+    T0, X_CO2, X_N2, X_H2O, p0_Pa, gas_meta = resolve_gas(cfg['gas'])
 
     # 2. Nozzle geometry
     nz            = cfg['nozzle']
@@ -259,7 +285,7 @@ def main():
 
     # 5. Report and plot
     metrics = compute_laser_metrics(results)
-    print_run_summary(results, metrics, x_nozzle_exit=x_nozzle_exit)
+    print_run_summary(results, metrics, gas_meta, x_nozzle_exit=x_nozzle_exit)
     plot_results(results)
 
 

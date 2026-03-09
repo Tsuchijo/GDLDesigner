@@ -31,10 +31,14 @@ def run_combustion(fuel: str, phi: float, p0_Pa: float,
     X_CO2, X_N2, X_H2O : mole fractions renormalized so their sum = 1
     X_full    : full product mole-fraction dict from Cantera
     X_other   : mole fraction of unmodelled species (CO, O2, H2, ...)
+    Y_fuel    : fuel mass fraction in the unburnt reactant mixture
+    Y_oxidizer: oxidizer (air) mass fraction in the unburnt reactant mixture
     """
     gas = ct.Solution(mechanism)
     gas.set_equivalence_ratio(phi, fuel, {'O2': 1.0, 'N2': 3.76})
     gas.TP = T_preheat, p0_Pa
+    Y_fuel     = float(gas.mass_fraction_dict().get(fuel, 0.0))
+    Y_oxidizer = 1.0 - Y_fuel
     gas.equilibrate('HP')   # adiabatic, constant-pressure
 
     X_full    = gas.mole_fraction_dict()
@@ -55,6 +59,8 @@ def run_combustion(fuel: str, phi: float, p0_Pa: float,
         X_H2O_raw / X_sum,
         X_full,
         X_other,
+        Y_fuel,
+        Y_oxidizer,
     )
 
 

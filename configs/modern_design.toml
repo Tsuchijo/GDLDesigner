@@ -1,0 +1,26 @@
+[run]
+title = "Modern Hardware store design"
+
+[gas]
+mode        = "combustion"
+fuel        = "C6H5CH3"          # Toluene (species name in Alkylaromatics.yaml)
+phi         = 0.8               # Lean equivalence ratio
+p0_atm      = 10.0                # Reservoir pressure [atm]
+T_preheat_K = 300.0              # Unburnt mixture temperature [K]
+mechanism   = "mechanisms/Alkylaromatics.yaml"
+
+[nozzle]
+# Planar slit nozzle: only height expands, width is constant.
+throat_width_m   = 0.025     # 25 mm (constant, major axis)
+throat_height_m  = 0.001     # 1 mm at throat (minor axis) → A* = 15 mm²
+area_ratio_exit  = 25.00    # Expands to square nozzle
+area_ratio_inlet = 10.0
+half_angle_deg   = 15.0 # Constant linear wedge
+
+[duct]
+length_m = 0.3               # No downstream duct
+
+[solver]
+n_points      = 500
+x_offset_frac = 0.01
+Da_threshold  = 1e-12
